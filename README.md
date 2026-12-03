@@ -1,4 +1,4 @@
-# Detect2night
+# Detect2day
 
 Static digital-forensics workspace with Supabase email/password authentication and per-user cloud persistence.
 
