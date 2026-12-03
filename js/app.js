@@ -85,6 +85,11 @@
     return (val >= 100 || exp === 0 ? val.toFixed(0) : val.toFixed(1)) + " " + units[exp];
   }
 
+  function shortHash(value) {
+    const text = String(value || "N/A");
+    return text.length > 24 ? text.slice(0, 24) + "…" : text;
+  }
+
   function formatTime(iso) {
     if (!iso) return "Unknown";
     return iso.replace("T", " ").replace("Z", " UTC");
@@ -118,9 +123,23 @@
     return appState.cases[0] ? appState.cases[0].id : "";
   }
 
-  async function persist() {
-    await window.JsonStorage.save(appState);
+  let saveFailureShown = false;
+  /* Saves in the background: the screen updates immediately, the badge shows "Saving…",
+     and a failed cloud save is reported instead of silently breaking the click. */
+  function persist() {
+    const pending = window.JsonStorage.save(appState);
     updateStorageBadge();
+    pending.then(() => {
+      saveFailureShown = false;
+      updateStorageBadge();
+    }, (error) => {
+      console.error("Detect2night save failed:", error);
+      updateStorageBadge();
+      if (!saveFailureShown) {
+        saveFailureShown = true;
+        notify("Could not save to the cloud (" + ((error && error.message) || "network error") + "). Your change is kept on this device and will be retried on your next change.");
+      }
+    });
   }
 
   function updateStorageBadge() {
@@ -138,17 +157,8 @@
           .join("");
       } catch (_) {}
     }
-    const view = new Uint8Array(buf);
-    let h1 = 0xdeadbeef, h2 = 0x41c64e6d, h3 = 0x9e3779b9, h4 = 0x3c6ef372;
-    for (let i = 0; i < view.length; i++) {
-      h1 = Math.imul(h1 ^ view[i], 2654435761);
-      h2 = Math.imul(h2 ^ view[i], 1597334677);
-      h3 = Math.imul(h3 ^ view[i], 2246822507);
-      h4 = Math.imul(h4 ^ view[i], 3266489909);
-    }
-    return [h1, h2, h3, h4, h1 ^ h3, h2 ^ h4, h1 + h2, h3 + h4]
-      .map((x) => (x >>> 0).toString(16).padStart(8, "0"))
-      .join("");
+    // No real SHA-256 available (usually a non-HTTPS page). Do not fabricate a look-alike hash.
+    throw new Error("SHA-256 hashing needs a secure (HTTPS) page. Open the site over HTTPS and try again.");
   }
 
   function guessMime(name) {
@@ -544,7 +554,16 @@
       buf = await slice.arrayBuffer();
     }
 
-    const sha256 = await calculateSha256(buf);
+    let sha256;
+    try {
+      sha256 = await calculateSha256(buf);
+    } catch (error) {
+      stagedItem = null;
+      loading.classList.add("is-hidden");
+      empty.classList.remove("is-hidden");
+      notify(error.message || "Could not compute a SHA-256 hash for this file.");
+      return;
+    }
     const caseId = getTargetCaseId();
     const nextNum = appState.evidence.reduce((max, e) => {
       const parsed = parseInt(String(e.id).split("-").pop(), 10);
@@ -966,7 +985,8 @@
 
   async function analyzeFilePhishing(name, sizeBytes, buffer) {
     const bytes = new Uint8Array(buffer);
-    const sha256 = await calculateSha256(buffer);
+    let sha256;
+    try { sha256 = await calculateSha256(buffer); } catch (_) { sha256 = "Unavailable"; }
     const magic = detectMagicBytes(bytes);
     const lowerName = name.toLowerCase();
     const ext = (lowerName.split(".").pop() || "");
@@ -1085,7 +1105,7 @@
         : `
           <div class="kv-box"><span>SIZE</span><strong>${sanitize((scan.meta && scan.meta.size) || "Sample")}</strong></div>
           <div class="kv-box"><span>SIGNATURE</span><strong>${sanitize((scan.meta && scan.meta.magic) || "Verified")}</strong></div>
-          <div class="kv-box"><span>SHA-256</span><strong class="hash-cell">${sanitize(((scan.meta && scan.meta.sha256) || "N/A").slice(0, 24))}…</strong></div>`;
+          <div class="kv-box"><span>SHA-256</span><strong class="hash-cell">${sanitize(shortHash(scan.meta && scan.meta.sha256))}</strong></div>`;
 
       bodyEl.innerHTML = `
         <div class="verdict-card">
@@ -1429,13 +1449,67 @@
     const editor = document.getElementById("notes-editor");
     if (!editor) return;
     if (editor.dataset.loaded !== "yes") {
-      editor.value = localStorage.getItem("detect2night-notes") || "";
+      editor.value = localStorage.getItem(userKey(NOTES_KEY)) || "";
       editor.dataset.loaded = "yes";
     }
   }
 
   /* Authentication and user-scoped cloud storage */
   let authenticatedUser = null;
+
+  /* Browser-local notes/photos are stored per user so accounts on the same browser never see each other's. */
+  const NOTES_KEY = "detect2night-notes";
+  const PHOTOS_KEY = "detect2night-note-photos";
+  let notePhotos = [];
+
+  function userKey(base) {
+    return base + ":" + (authenticatedUser && authenticatedUser.id ? authenticatedUser.id : "anonymous");
+  }
+
+  function drawNotePhotos() {
+    const photoBox = document.getElementById("assistant-note-photos");
+    if (!photoBox) return;
+    photoBox.innerHTML = notePhotos.map((src, i) => `<figure class="assistant-note-photo"><img src="${src}" alt="Investigation note attachment ${i + 1}"><button type="button" data-remove-note-photo="${i}" aria-label="Remove photo">×</button></figure>`).join("");
+  }
+
+  function loadUserNotes() {
+    const text = localStorage.getItem(userKey(NOTES_KEY)) || "";
+    try { notePhotos = JSON.parse(localStorage.getItem(userKey(PHOTOS_KEY)) || "[]"); } catch (_) { notePhotos = []; }
+    if (!Array.isArray(notePhotos)) notePhotos = [];
+    const editor = document.getElementById("notes-editor");
+    const assistant = document.getElementById("assistant-notes-editor");
+    if (editor) { editor.value = text; editor.dataset.loaded = "yes"; }
+    if (assistant) assistant.value = text;
+    drawNotePhotos();
+  }
+
+  /* Wipes every piece of per-user state held in memory or on screen. Called on sign-in and sign-out. */
+  function resetSessionUi() {
+    const byId = (id) => document.getElementById(id);
+    selectedEvidenceId = null;
+    stagedItem = null;
+    latestPhishScan = null;
+    chatLog = [];
+    currentView = "dashboard";
+    clearStagedEvidence();
+    ["login-password", "global-search", "case-search", "case-title-input", "case-investigator-input", "case-notes-input", "ev-note-input", "phish-url-input", "timeline-search", "report-notes-input", "ai-input"]
+      .forEach((id) => { const el = byId(id); if (el) el.value = ""; });
+    ["case-filter-status", "case-filter-priority", "phish-filter-verdict"]
+      .forEach((id) => { const el = byId(id); if (el) el.value = "all"; });
+    const clearHtml = ["ai-messages", "ai-evidence-select", "lab-meta-grid", "modal-body", "phish-verdict-body", "phish-result-actions"];
+    clearHtml.forEach((id) => { const el = byId(id); if (el) el.innerHTML = ""; });
+    const modal = byId("modal-backdrop"); if (modal) modal.classList.add("is-hidden");
+    const panel = byId("ai-robot-panel"); if (panel) panel.classList.add("is-hidden");
+    const toggle = byId("ai-robot-toggle"); if (toggle) toggle.setAttribute("aria-expanded", "false");
+    const form = byId("create-case-form"); if (form) form.classList.add("is-hidden");
+    notePhotos = [];
+    ["notes-editor", "assistant-notes-editor"].forEach((id) => {
+      const el = byId(id);
+      if (el) { el.value = ""; delete el.dataset.loaded; }
+    });
+    drawNotePhotos();
+    setMenuOpen(false);
+  }
   function showLogin(message) {
     document.getElementById("login-view").classList.remove("is-hidden");
     document.getElementById("landing-view").classList.add("is-hidden");
@@ -1464,8 +1538,11 @@
         errorBox.textContent = "Account created. Check your email to confirm it, then sign in.";
         return;
       }
+      const nextState = await window.JsonStorage.initForUser(user.id);
+      resetSessionUi();
       authenticatedUser = user;
-      appState = await window.JsonStorage.initForUser(user.id);
+      appState = nextState;
+      loadUserNotes();
       updateSidebarState();
       updateStorageBadge();
       showLanding();
@@ -1513,14 +1590,22 @@
     document.getElementById("login-back-btn").addEventListener("click", () => showLogin("Sign in to continue."));
     document.getElementById("use-demo-login").addEventListener("click", async () => {
       if (window.Detect2nightAuth && window.Detect2nightAuth.configured) return;
+      resetSessionUi();
       authenticatedUser = { id: "offline-demo" };
       appState = await window.JsonStorage.init();
+      loadUserNotes();
       showLanding();
     });
     document.getElementById("logout-btn").addEventListener("click", async () => {
+      await window.JsonStorage.flush();
+      if (window.JsonStorage.hasUnsyncedChanges() && !confirm("Your latest changes could not be saved to the cloud. Sign out anyway?")) return;
       try { if (window.Detect2nightAuth && window.Detect2nightAuth.configured) await window.Detect2nightAuth.signOut(); }
       catch (error) { notify("Sign out failed: " + error.message); return; }
       authenticatedUser = null;
+      window.JsonStorage.clearSession();
+      appState = window.JsonStorage.blank();
+      resetSessionUi();
+      updateSidebarState();
       showLogin("You have signed out.");
     });
     if (window.Detect2nightAuth && window.Detect2nightAuth.configured) {
@@ -1649,6 +1734,7 @@
       if (!file) return;
       try {
         appState = await window.JsonStorage.importJson(file);
+        persist();
         selectedEvidenceId = null;
         latestPhishScan = null;
         chatLog = [];
@@ -1663,6 +1749,7 @@
 
     document.getElementById("reset-demo-btn").addEventListener("click", async () => {
       appState = await window.JsonStorage.reset();
+      persist();
       selectedEvidenceId = null;
       latestPhishScan = null;
       chatLog = [];
@@ -1944,21 +2031,14 @@
       });
     });
     const assistantNotes = document.getElementById("assistant-notes-editor");
-    const photoStoreKey = "detect2night-note-photos";
-    const notePhotos = (() => { try { return JSON.parse(localStorage.getItem(photoStoreKey) || "[]"); } catch (_) { return []; } })();
     if (assistantNotes) {
-      assistantNotes.value = localStorage.getItem("detect2night-notes") || "";
       assistantNotes.addEventListener("input", () => {
-        localStorage.setItem("detect2night-notes", assistantNotes.value);
+        localStorage.setItem(userKey(NOTES_KEY), assistantNotes.value);
         const status = document.getElementById("assistant-note-save-state");
         if (status) status.textContent = "Saved just now";
         const legacy = document.getElementById("notes-editor"); if (legacy) legacy.value = assistantNotes.value;
       });
       const photoBox = document.getElementById("assistant-note-photos");
-      const drawPhotos = () => {
-        photoBox.innerHTML = notePhotos.map((src, i) => `<figure class="assistant-note-photo"><img src="${src}" alt="Investigation note attachment ${i + 1}"><button type="button" data-remove-note-photo="${i}" aria-label="Remove photo">×</button></figure>`).join("");
-      };
-      drawPhotos();
       document.getElementById("assistant-note-photo").addEventListener("change", async (event) => {
         const files = Array.from(event.target.files || []).filter(f => f.type.startsWith("image/"));
         for (const file of files) {
@@ -1971,27 +2051,27 @@
           canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
           notePhotos.push(canvas.toDataURL("image/jpeg", 0.72));
         }
-        try { localStorage.setItem(photoStoreKey, JSON.stringify(notePhotos)); drawPhotos(); document.getElementById("assistant-note-save-state").textContent = "Notes & photos saved"; }
+        try { localStorage.setItem(userKey(PHOTOS_KEY), JSON.stringify(notePhotos)); drawNotePhotos(); document.getElementById("assistant-note-save-state").textContent = "Notes & photos saved"; }
         catch (_) { notify("Photo storage is full. Remove an older photo and try again."); }
         event.target.value = "";
       });
       photoBox.addEventListener("click", (event) => {
         const remove = event.target.closest("[data-remove-note-photo]"); if (!remove) return;
-        notePhotos.splice(Number(remove.dataset.removeNotePhoto), 1); localStorage.setItem(photoStoreKey, JSON.stringify(notePhotos)); drawPhotos();
+        notePhotos.splice(Number(remove.dataset.removeNotePhoto), 1); localStorage.setItem(userKey(PHOTOS_KEY), JSON.stringify(notePhotos)); drawNotePhotos();
       });
       document.getElementById("assistant-note-download").addEventListener("click", () => downloadFile("detect2night-investigation-notes.txt", assistantNotes.value, "text/plain"));
     }
 
     const notesEditor = document.getElementById("notes-editor");
     if (notesEditor) notesEditor.addEventListener("input", () => {
-      localStorage.setItem("detect2night-notes", notesEditor.value);
+      localStorage.setItem(userKey(NOTES_KEY), notesEditor.value);
       const state = document.getElementById("notes-save-state");
       if (state) state.textContent = "Saved on this device";
     });
     document.getElementById("notes-download-btn")?.addEventListener("click", () => downloadFile("detect2night-notes.txt", notesEditor.value, "text/plain"));
     document.getElementById("notes-clear-btn")?.addEventListener("click", () => {
       if (!confirm("Clear all saved notes on this device?")) return;
-      notesEditor.value = ""; localStorage.removeItem("detect2night-notes");
+      notesEditor.value = ""; localStorage.removeItem(userKey(NOTES_KEY));
       document.getElementById("notes-save-state").textContent = "Notes cleared";
     });
     document.getElementById("ai-chat-form").addEventListener("submit", (e) => {
@@ -2025,18 +2105,23 @@
   async function init() {
     setupEvents();
     try {
-      const session = window.Detect2nightAuth && window.Detect2nightAuth.configured ? await window.Detect2nightAuth.getSession() : null;
+      const cloudMode = Boolean(window.Detect2nightAuth && window.Detect2nightAuth.configured);
+      const session = cloudMode ? await window.Detect2nightAuth.getSession() : null;
       if (session && session.user) {
+        const nextState = await window.JsonStorage.initForUser(session.user.id);
         authenticatedUser = session.user;
-        appState = await window.JsonStorage.initForUser(session.user.id);
+        appState = nextState;
+        loadUserNotes();
         showLanding();
       } else {
-        appState = await window.JsonStorage.init();
+        appState = cloudMode ? window.JsonStorage.blank() : await window.JsonStorage.init();
         showLogin("");
       }
     } catch (error) {
       console.error("Detect2night startup:", error);
-      appState = await window.JsonStorage.init();
+      authenticatedUser = null;
+      window.JsonStorage.clearSession();
+      appState = window.JsonStorage.blank();
       showLogin("Could not load your cloud data: " + error.message);
     }
     rollNextCaseId();

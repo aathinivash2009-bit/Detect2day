@@ -1,21 +1,36 @@
 /**
  * JSON Storage Module for Detect2night.
- * Syncs with data/store.json via /api/store when served by server.js,
- * and falls back cleanly to static data/store.json + browser JSON localStorage.
+ *
+ * Cloud data lives in Supabase (one row per signed-in user, protected by RLS).
+ * The browser keeps a local cache of that row under a key that includes the user's id,
+ * so one account's cached workspace is never read by another account on the same browser.
+ * Anonymous / offline-demo mode (Supabase not configured) uses the legacy cache key and the
+ * static data/store.json fallback.
  */
 (function (global) {
   "use strict";
 
-  const STORAGE_KEY = "brainstormdf_json_store_v1";
-  const API_URL = "/api/store";
+  // Legacy key: now used ONLY for anonymous / offline-demo mode. Signed-in users get "<key>:<userId>".
+  const LEGACY_KEY = "brainstormdf_json_store_v1";
   const STATIC_JSON_URL = "./data/store.json";
 
   let storageMode = "json-local";
   let activeUserId = null;
+  let pendingSaves = 0;
+  let lastSaveFailed = false;
+  let saveChain = Promise.resolve();
   const cloudTable = (global.DETECT2DAY_SUPABASE || {}).dataTable || "detect2night_user_data";
 
   function clone(obj) {
     return JSON.parse(JSON.stringify(obj));
+  }
+
+  function cacheKey(userId) {
+    return userId ? LEGACY_KEY + ":" + userId : LEGACY_KEY;
+  }
+
+  function getClient() {
+    return global.Detect2nightAuth && global.Detect2nightAuth.client;
   }
 
   function isValidStore(data) {
@@ -36,9 +51,9 @@
     return data;
   }
 
-  function readLocalJson() {
+  function readLocalJson(key) {
     try {
-      const raw = localStorage.getItem(STORAGE_KEY);
+      const raw = localStorage.getItem(key);
       if (!raw) return null;
       const parsed = JSON.parse(raw);
       return isValidStore(parsed) ? parsed : null;
@@ -47,33 +62,26 @@
     }
   }
 
-  function writeLocalJson(data) {
+  function writeLocalJson(data, key) {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+      localStorage.setItem(key, JSON.stringify(data));
     } catch (_) {}
   }
 
+  /* Placeholder workspace (demo seed, memory only). Never reads or writes browser storage. */
+  function blank() {
+    return normalizeStore(clone(global.BRAINSTORMDF_SEED));
+  }
+
+  /* Anonymous / offline-demo startup. Not used for signed-in users. */
   async function init() {
+    const local = readLocalJson(LEGACY_KEY);
+    if (local) {
+      storageMode = global.location && global.location.protocol.startsWith("http") ? "json-static" : "json-local";
+      return normalizeStore(local);
+    }
+
     if (global.location && global.location.protocol.startsWith("http")) {
-      try {
-        const res = await fetch(API_URL, { cache: "no-store" });
-        if (res.ok) {
-          const data = await res.json();
-          if (isValidStore(data)) {
-            storageMode = "json-file";
-            const normalized = normalizeStore(data);
-            writeLocalJson(normalized);
-            return normalized;
-          }
-        }
-      } catch (_) {}
-
-      const local = readLocalJson();
-      if (local) {
-        storageMode = "json-static";
-        return normalizeStore(local);
-      }
-
       try {
         const staticRes = await fetch(STATIC_JSON_URL, { cache: "no-store" });
         if (staticRes.ok) {
@@ -81,73 +89,92 @@
           if (isValidStore(staticData)) {
             storageMode = "json-static";
             const normalized = normalizeStore(staticData);
-            writeLocalJson(normalized);
+            writeLocalJson(normalized, LEGACY_KEY);
             return normalized;
           }
         }
       } catch (_) {}
     }
 
-    const localFallback = readLocalJson();
-    if (localFallback) {
-      storageMode = "json-local";
-      return normalizeStore(localFallback);
-    }
-
-    const seed = clone(global.BRAINSTORMDF_SEED);
+    const seed = blank();
     storageMode = "json-local";
-    writeLocalJson(seed);
+    writeLocalJson(seed, LEGACY_KEY);
     return seed;
   }
 
+  /* Signed-in startup. Cloud is the source of truth; any failure is thrown (no fallback to another user's cache). */
   async function initForUser(userId) {
-    activeUserId = userId;
-    const client = global.Detect2nightAuth && global.Detect2nightAuth.client;
-    if (!client || !userId) return init();
+    const client = getClient();
+    if (!client || !userId) throw new Error("Cloud storage is not available. Check js/supabase-config.js.");
     const { data, error } = await client.from(cloudTable).select("data").eq("user_id", userId).maybeSingle();
     if (error) throw error;
+
+    let state;
     if (data && isValidStore(data.data)) {
-      storageMode = "supabase";
-      const normalized = normalizeStore(data.data);
-      writeLocalJson(normalized);
-      return normalized;
+      state = normalizeStore(data.data);
+    } else {
+      state = blank();
+      const { error: insertError } = await client.from(cloudTable).upsert({ user_id: userId, data: state, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+      if (insertError) throw insertError;
     }
-    const seed = clone(global.BRAINSTORMDF_SEED);
+
+    activeUserId = userId;
     storageMode = "supabase";
-    const { error: insertError } = await client.from(cloudTable).upsert({ user_id: userId, data: seed, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
-    if (insertError) throw insertError;
-    writeLocalJson(seed);
-    return seed;
+    lastSaveFailed = false;
+    writeLocalJson(state, cacheKey(userId));
+    return state;
   }
 
-  async function save(state) {
-    writeLocalJson(state);
-    if (activeUserId && global.Detect2nightAuth && global.Detect2nightAuth.client) {
-      const { error } = await global.Detect2nightAuth.client.from(cloudTable).upsert({ user_id: activeUserId, data: state, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
+  /**
+   * Save the workspace. The local cache is written immediately; the cloud upsert runs in a serialized
+   * queue so saves never overlap or arrive out of order. Returns a promise that rejects if the cloud
+   * save fails (callers decide how to report it).
+   */
+  function save(state) {
+    const client = getClient();
+    const uid = activeUserId;
+
+    // Supabase configured but nobody signed in: never persist anywhere.
+    if (client && !uid) return Promise.resolve({ ok: false, skipped: true, mode: storageMode });
+
+    writeLocalJson(state, cacheKey(uid));
+    if (!client) return Promise.resolve({ ok: true, mode: storageMode });
+
+    pendingSaves++;
+    const run = async () => {
+      // The user signed out (or switched) while this save was queued: do not write their data.
+      if (activeUserId !== uid) return { ok: false, skipped: true, mode: storageMode };
+      const { error } = await client.from(cloudTable).upsert({ user_id: uid, data: state, updated_at: new Date().toISOString() }, { onConflict: "user_id" });
       if (error) throw error;
-      storageMode = "supabase";
-      return { ok: true, mode: storageMode };
-    }
-    if (storageMode === "supabase") return { mode: storageMode, label: "Supabase · Cloud Sync" };
-    if (storageMode === "json-file") {
-      try {
-        const res = await fetch(API_URL, {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(state)
-        });
-        if (res.ok) {
-          return { ok: true, mode: storageMode };
-        }
-      } catch (_) {}
-    }
-    return { ok: true, mode: storageMode };
+      return { ok: true, mode: "supabase" };
+    };
+    const task = saveChain.then(run, run);
+    saveChain = task.then(() => {}, () => {});
+    return task.then(
+      (result) => { pendingSaves--; if (result.ok) lastSaveFailed = false; return result; },
+      (error) => { pendingSaves--; lastSaveFailed = true; throw error; }
+    );
   }
 
+  /* Wait for every queued save to settle (never rejects). */
+  function flush() {
+    return saveChain;
+  }
+
+  function hasUnsyncedChanges() {
+    return lastSaveFailed;
+  }
+
+  /* Forget the signed-in user (call on sign out). */
+  function clearSession() {
+    activeUserId = null;
+    storageMode = "json-local";
+    lastSaveFailed = false;
+  }
+
+  /* Returns a fresh demo workspace. The caller assigns it and calls persist(). */
   async function reset() {
-    const fresh = clone(global.BRAINSTORMDF_SEED);
-    await save(fresh);
-    return fresh;
+    return blank();
   }
 
   function exportJson(state, filename) {
@@ -163,20 +190,21 @@
     URL.revokeObjectURL(url);
   }
 
+  /* Validates an imported file and returns it. The caller assigns it and calls persist(). */
   async function importJson(file) {
     const text = await file.text();
     const parsed = JSON.parse(text);
     if (!isValidStore(parsed)) {
       throw new Error("Invalid Detect2night JSON store format.");
     }
-    await save(parsed);
     return parsed;
   }
 
   function getModeInfo() {
-    if (storageMode === "supabase") return { mode: storageMode, label: "Supabase · Cloud Sync" };
-    if (storageMode === "json-file") {
-      return { mode: storageMode, label: "JSON Module · store.json" };
+    if (storageMode === "supabase") {
+      if (pendingSaves > 0) return { mode: storageMode, label: "Supabase · Saving…" };
+      if (lastSaveFailed) return { mode: storageMode, label: "Supabase · Not saved" };
+      return { mode: storageMode, label: "Supabase · Cloud Sync" };
     }
     if (storageMode === "json-static") {
       return { mode: storageMode, label: "JSON Module · Browser Store" };
@@ -187,7 +215,11 @@
   global.JsonStorage = {
     init,
     initForUser,
+    blank,
     save,
+    flush,
+    hasUnsyncedChanges,
+    clearSession,
     reset,
     exportJson,
     importJson,
