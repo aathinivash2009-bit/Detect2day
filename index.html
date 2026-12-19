@@ -114,7 +114,7 @@
           </div>
         </div>
 
-        <div class="landing-panel glass-panel" aria-label="Analyst Authentication &amp; Case Snapshot">
+        <div class="landing-panel glass-panel" aria-label="Analyst Identity &amp; Case Snapshot">
           <div class="panel-header-row">
             <span class="mono-label">ACTIVE CASE DOSSIER</span>
             <span class="pill pill-green">ONLINE</span>
@@ -243,7 +243,6 @@
             <select id="active-case-select" aria-label="Select active case context"></select>
           </div>
 
-          <button id="logout-btn" class="btn btn-ghost btn-sm" type="button">Sign out</button>
           <div class="system-status">
             <span class="live-dot" aria-hidden="true"></span>
             <span>Lab Ready</span>
@@ -745,25 +744,6 @@
   </div>
 
 
-  <!-- LOGIN GATE: demo mode now; Supabase can be enabled in js/supabase-config.js -->
-  <section id="login-view" class="login-view is-hidden" aria-label="Detect2day sign in">
-    <div class="login-card glass-panel">
-      <div class="login-mark">D<span>2</span></div>
-      <p class="eyebrow">DETECT2DAY · SECURE WORKSPACE</p>
-      <h1>Welcome back</h1>
-      <p class="panel-sub">Sign in or create an account to access your digital forensics workspace.</p>
-      <form id="login-form" class="stacked-form">
-        <div class="field"><label for="login-email">Email</label><input id="login-email" type="email" autocomplete="username" placeholder="analyst@detect2day.local" required></div>
-        <div class="field"><label for="login-password">Password</label><input id="login-password" type="password" autocomplete="current-password" placeholder="Enter your password" required></div>
-        <p id="login-error" class="login-error" role="alert"></p>
-        <button id="login-submit-btn" class="btn btn-primary login-submit" type="submit">Sign in to workspace →</button>
-        <button id="signup-btn" class="btn btn-secondary login-submit" type="button">Create new account</button>
-      </form>
-      <div class="demo-credentials" id="demo-credentials"><span class="mono-label">OFFLINE DEMO</span><div>Demo mode is available only when Supabase is not configured.</div><button id="use-demo-login" class="btn btn-secondary btn-sm" type="button">Use demo mode</button></div>
-      <button id="login-back-btn" class="btn btn-ghost btn-sm" type="button">← Back to welcome</button>
-      <p id="login-footnote" class="login-footnote">Your cases and reports sync to your private Supabase account.</p>
-    </div>
-  </section>
 
   <!-- MODAL FOR CUSTODY AUDIT -->
   <div id="modal-backdrop" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="modal-title">
@@ -782,9 +762,6 @@
   <!-- TOAST NOTIFICATIONS -->
   <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="js/supabase-config.js"></script>
-  <script src="js/supabase-auth.js"></script>
   <script src="js/default-seed.js"></script>
   <script src="js/json-storage.js"></script>
   <script src="js/app.js"></script>
